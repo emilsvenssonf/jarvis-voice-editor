@@ -169,6 +169,15 @@ def probe(path):
 
 # ---------------------------------------------------------------- commands: add / wait / status
 
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to https, so a link cannot be downgraded on the way."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme != "https":
+            raise SystemExit("That link redirects to an address that is not https, so it was not downloaded.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def cmd_add(a):
     d = edit_dir(a.slug)
     d.mkdir(parents=True, exist_ok=True)
@@ -176,13 +185,15 @@ def cmd_add(a):
     n = sess["version"] + 1
     dest = d / f"v{n}.mp4"
     src = a.video
-    is_url = re.match(r"^https?://", src) is not None
+    is_url = re.match(r"^https?://", src, re.I) is not None
+    if is_url and not src.lower().startswith("https://"):
+        raise SystemExit("Only https links can be added. Use an https link, or download the file and add its path.")
 
     if is_url:
         tmp = d / f"v{n}.download"
         print(f"Downloading version {n} ...")
         req = urllib.request.Request(src, headers={"User-Agent": "voice-review/1"})
-        with urllib.request.urlopen(req) as resp, open(tmp, "wb") as f:
+        with urllib.request.build_opener(HttpsOnly).open(req) as resp, open(tmp, "wb") as f:
             shutil.copyfileobj(resp, f, 1 << 20)
         local = tmp
     else:
@@ -577,9 +588,27 @@ def clean_notes(raw, fps):
     return sorted(out, key=lambda x: x["t"])
 
 
+LOCAL_HOSTS = ("localhost", "127.0.0.1")
+
+
+def is_local(netloc):
+    try:
+        return urlparse("//" + (netloc or "")).hostname in LOCAL_HOSTS
+    except ValueError:
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def _refused(self):
+        """True (and answered 403) unless the request was addressed to this computer by name. A web page that points
+        its own domain at 127.0.0.1 (DNS rebinding) still sends that domain as Host, so it is turned away here."""
+        if is_local(self.headers.get("Host")):
+            return False
+        self.send_error(403)
+        return True
 
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -635,6 +664,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get("Content-Length") or 0))
 
     def do_GET(self):
+        if self._refused():
+            return
         u = urlparse(self.path)
         q = parse_qs(u.query)
         p = unquote(u.path)
@@ -655,9 +686,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if self._refused():
+            return
         u = urlparse(self.path)
         q = parse_qs(u.query)
-        if self.headers.get("Origin") and urlparse(self.headers["Origin"]).hostname not in ("localhost", "127.0.0.1"):
+        if self.headers.get("Origin") and urlparse(self.headers["Origin"]).hostname not in LOCAL_HOSTS:
             return self.send_error(403)
         body = self._body()
         if u.path == "/api/transcribe":
@@ -823,6 +856,11 @@ def cmd_doctor(a):
         raise SystemExit(1)
 
 
+# What setup installs, pinned so a later release cannot change it. These have ready-made builds for Python 3.9 and newer on Windows and Mac.
+PIP = "pip==25.3"
+PACKAGES = ["mlx-whisper==0.4.3" if APPLE_SILICON else "faster-whisper==1.2.1", "numpy>=1.26,<3", "imageio-ffmpeg==0.6.0"]
+
+
 def cmd_setup(a):
     """Install speech-to-text (and ffmpeg if the computer has none) into the studio's own folder. Nothing system-wide."""
     if sys.version_info < (3, 9):
@@ -835,10 +873,9 @@ def cmd_setup(a):
     if not py.is_file():
         print(f"Creating {OWN_ENV / 'venv'} ...", flush=True)
         subprocess.run([sys.executable, "-m", "venv", str(OWN_ENV / "venv")], check=True)
-    pkgs = (["mlx-whisper"] if APPLE_SILICON else ["faster-whisper"]) + ["numpy", "imageio-ffmpeg"]
-    print("Installing " + ", ".join(pkgs) + " ...", flush=True)
-    subprocess.run([str(py), "-m", "pip", "install", "--quiet", "--upgrade", "pip"], check=False)
-    subprocess.run([str(py), "-m", "pip", "install", "--quiet", "--only-binary", ":all:", *pkgs], check=True)
+    print("Installing " + ", ".join(PACKAGES) + " ...", flush=True)
+    subprocess.run([str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", PIP], check=False)
+    subprocess.run([str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--only-binary", ":all:", *PACKAGES], check=True)
     print("READY. The speech model itself downloads the first time the studio starts.")
 
 
